@@ -21,6 +21,7 @@ listed in status.json staleBodies. Prints exactly one short, sanitized status li
   "ERROR horizons unavailable|horizons timeout|interrupted|bodies.json unreadable|catalog.json unreadable|update failed"  exit 1
 Run-level deadline (--deadline / SOLAR_SCOPE_DEADLINE, default 45 s; --extras default 150 s); per request min(15 s, remaining).
 A timeout or connection failure means the server is down: no retries, remaining bodies kept stale.
+Replies are read with a hard size cap (2 MiB; error bodies 64 KiB) and at most 4000 rows; larger replies are rejected.
 status.json is always written, also on deadline, SIGTERM and SIGINT. No .tmp files are left behind.
 Full error details go only to <dir>/update.log (rotated to update.log.1 at ~200 KB).
 """
@@ -34,6 +35,10 @@ MIN_INTERVAL_S = 1.5
 JITTER_S = float(os.environ.get("SOLAR_SCOPE_JITTER_S", "0.5"))
 BACKOFF_S = float(os.environ.get("SOLAR_SCOPE_BACKOFF_S", "5"))
 REQUEST_TIMEOUT_S = 15.0
+# Size bounds (a real reply: ~203 bytes per daily row; the default full run, 731 rows, is ~148 KB).
+MAX_RESPONSE_BYTES = 2 * 1024 * 1024   # whole JSON reply, read with this hard cap before decoding (~13x the largest default reply)
+MAX_ERROR_BYTES = 64 * 1024            # HTTP error bodies: only this much is read (2000 chars are logged)
+MAX_ROWS = 4000                        # vectors per reply (default full run 731; --years is limited to 5 = 3653 rows)
 DEFAULT_DEADLINE_S = float(os.environ.get("SOLAR_SCOPE_DEADLINE", "45"))
 EXTRAS_DEADLINE_S = float(os.environ.get("SOLAR_SCOPE_DEADLINE", "150"))
 EXTRAS_BEFORE_D, EXTRAS_AFTER_D, EXTRAS_STEP_D = 8, 364, 4
@@ -90,9 +95,17 @@ def _query(params):
     req = urllib.request.Request(API + "?" + urllib.parse.urlencode(q), headers={"User-Agent": "solar-scope-ephem/0.3"})
     try:
         with urllib.request.urlopen(req, timeout=timeout) as r:
-            raw = r.read().decode("utf-8", "replace")
-    except urllib.error.HTTPError as ex:  # server answered (e.g. 503): an error body, retryable
-        raise HorizonsError(f"HTTP {ex.code}: " + ex.read().decode("utf-8", "replace")[:2000])
+            n = r.headers.get("Content-Length")
+            if n and n.isdigit() and int(n) > MAX_RESPONSE_BYTES:
+                raise HorizonsError(f"response too large: Content-Length {n} > {MAX_RESPONSE_BYTES} bytes")
+            body = r.read(MAX_RESPONSE_BYTES + 1)   # hard cap: never buffers more than the limit
+            if len(body) > MAX_RESPONSE_BYTES: raise HorizonsError(f"response too large: over {MAX_RESPONSE_BYTES} bytes")
+            raw = body.decode("utf-8", "replace")
+    except urllib.error.HTTPError as ex:  # server answered (e.g. 503): an error body, retryable; read at most MAX_ERROR_BYTES
+        try: eb = ex.read(MAX_ERROR_BYTES)
+        except Exception: eb = b""
+        finally: ex.close()
+        raise HorizonsError(f"HTTP {ex.code}: " + eb.decode("utf-8", "replace")[:2000])
     except (socket.timeout, TimeoutError) as ex:
         raise ServerDown("horizons timeout", f"{type(ex).__name__}: {ex} (timeout {timeout:.1f}s)")
     except urllib.error.URLError as ex:
@@ -113,9 +126,11 @@ def parse(result):
     """Vectors between $$SOE/$$EOE. Anything else (wldini/LTKERNL/VLRDC errors, notices) is a failure."""
     if "$$SOE" not in result or "$$EOE" not in result:
         raise HorizonsError("no $$SOE data: " + " ".join(result.split())[:2000])
+    lines = result.split("$$SOE")[1].split("$$EOE")[0].strip().splitlines()
+    if len(lines) > MAX_ROWS: raise HorizonsError(f"too many rows: {len(lines)} > {MAX_ROWS}")
     rows = []
     try:
-        for line in result.split("$$SOE")[1].split("$$EOE")[0].strip().splitlines():
+        for line in lines:
             f = [x.strip() for x in line.split(",")]
             rows.append([float(f[0])] + [float(x) for x in f[2:8]])
     except (ValueError, IndexError):
@@ -349,7 +364,7 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--cache-dir", default=default_cache_dir())
     ap.add_argument("--bodies", default=os.path.join(HERE, "bodies.json"))
-    ap.add_argument("--years", type=float, default=1.0)
+    ap.add_argument("--years", type=float, default=1.0, help="full mode: +-Y years daily, 0 < Y <= 5 (default 1)")
     ap.add_argument("--ids", default="")
     ap.add_argument("--live", action="store_true", help="fetch the 3 h live window into live.json")
     ap.add_argument("--force", action="store_true", help="with --live: ignore the 25-minute freshness check")
@@ -357,6 +372,7 @@ def main(argv=None):
     ap.add_argument("--catalog", default=os.path.join(HERE, "catalog.json"))
     ap.add_argument("--deadline", type=float, default=None, help="whole-run limit in seconds (default 45; --extras 150)")
     a = ap.parse_args(argv)
+    a.years = min(max(a.years, 0.1), 5.0)  # keeps a full reply under MAX_ROWS
     if a.deadline is None: a.deadline = EXTRAS_DEADLINE_S if a.extras else DEFAULT_DEADLINE_S
     _logdir[0] = a.cache_dir
     _deadline[0] = time.monotonic() + max(1.0, a.deadline)
