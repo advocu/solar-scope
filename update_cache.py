@@ -21,7 +21,7 @@ listed in status.json staleBodies. Prints exactly one short, sanitized status li
   "ERROR horizons unavailable|horizons timeout|interrupted|bodies.json unreadable|catalog.json unreadable|update failed"  exit 1
 Run-level deadline (--deadline / SOLAR_SCOPE_DEADLINE, default 45 s; --extras default 150 s); per request min(15 s, remaining).
 A timeout or connection failure means the server is down: no retries, remaining bodies kept stale.
-Replies are read with a hard size cap (2 MiB; error bodies 64 KiB) and at most 4000 rows; larger replies are rejected.
+Replies are read with a hard size cap (2 MiB; error bodies 64 KiB) and at most 4000 rows; larger replies are rejected. Redirects are rejected without reading the body.
 status.json is always written, also on deadline, SIGTERM and SIGINT. No .tmp files are left behind.
 Full error details go only to <dir>/update.log (rotated to update.log.1 at ~200 KB).
 """
@@ -61,6 +61,17 @@ class Interrupted(BaseException):
     """SIGTERM/SIGINT or the hard deadline alarm; BaseException so per-body handlers don't eat it."""
     def __init__(self, reason): super().__init__(reason); self.reason = reason
 
+class _NoRedirects(urllib.request.HTTPRedirectHandler):
+    """Reject every 3xx before the default handler's unbounded fp.read()."""
+    def http_error_302(self, req, fp, code, msg, headers):
+        try: fp.close()
+        except Exception: pass
+        loc = headers.get("location") or headers.get("uri") or ""
+        raise HorizonsError(f"HTTP {code} redirect rejected" + (f": {loc[:200]}" if loc else ""))
+    http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
+
+_opener = urllib.request.build_opener(_NoRedirects)  # Horizons answers 200; a redirect is a failure, not followed
+
 _deadline = [None]  # time.monotonic() value
 def _remaining():
     return float("inf") if _deadline[0] is None else _deadline[0] - time.monotonic()
@@ -94,7 +105,7 @@ def _query(params):
     if timeout < 0.5: raise ServerDown("horizons timeout", "deadline reached")
     req = urllib.request.Request(API + "?" + urllib.parse.urlencode(q), headers={"User-Agent": "solar-scope-ephem/0.3"})
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as r:
+        with _opener.open(req, timeout=timeout) as r:
             n = r.headers.get("Content-Length")
             if n and n.isdigit() and int(n) > MAX_RESPONSE_BYTES:
                 raise HorizonsError(f"response too large: Content-Length {n} > {MAX_RESPONSE_BYTES} bytes")
